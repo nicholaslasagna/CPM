@@ -41,6 +41,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <errno.h>
+#include <limits.h>
 
 // configuration
 #define MAX_ACT      100
@@ -65,9 +67,11 @@ static Activity act[MAX_ACT];
 static Edge *head[MAX_NODE + 1] = {NULL};
 static Edge *tail_[MAX_NODE + 1] = {NULL};
 static int indeg [MAX_NODE + 1] = {0};
-static int earliest[MAX_NODE + 1] = {0};
-static int latest [MAX_NODE + 1] = {0};
-static int slack [MAX_NODE + 1] = {0};
+// Every timing calculation spans at most MAX_ACT input durations.
+_Static_assert(INT_MAX <= LLONG_MAX / (2 * MAX_ACT), "timing type is too small");
+static long long earliest[MAX_NODE + 1] = {0};
+static long long latest [MAX_NODE + 1] = {0};
+static long long slack [MAX_NODE + 1] = {0};
 static int parent [MAX_NODE + 1] = {0};
 static int topo [MAX_NODE + 1] = {0};
 
@@ -95,40 +99,67 @@ static void addEdge(int u, int v, int w) {
         nodeCnt = v;
 }
 
+// Convert a complete decimal token before using it as an index or weight.
+static bool parseNumber(const char *token, int min, int max, int *result) {
+    if (!token) return false;
+    errno = 0;
+    char *end;
+    long n = strtol(token, &end, 10);
+    if (errno == ERANGE || end == token || *end != '\0' || n < min || n > max)
+        return false;
+    *result = (int)n;
+    return true;
+}
+
+static bool readLine(FILE *fp, char *line, int capacity) {
+    if (!fgets(line, capacity, fp)) {
+        if (ferror(fp)) { perror("read"); exit(EXIT_FAILURE); }
+        return false;
+    }
+    if (!strchr(line, '\n') && !feof(fp)) {
+        fprintf(stderr, "Input line is too long or invalid\n");
+        exit(EXIT_FAILURE);
+    }
+    return true;
+}
+
 // read cpm file:
 // Read file of activities; build graph and populate act array
 static void readFile(const char *fname) {
     FILE *fp = fopen(fname, "r");
     if (!fp) { perror(fname); exit(EXIT_FAILURE); }
 
-    // first number is count of activities
-    int nodeCntHint = 0;
-    if (fscanf(fp, "%d", &nodeCntHint) != 1 || nodeCntHint < 2 || nodeCntHint > MAX_NODE){
+    const char *spaces = " \t\r\n\v\f";
+    char line[256];
+    int nodeCntHint;
+    if (!readLine(fp, line, sizeof line) ||
+        !parseNumber(strtok(line, spaces), 2, MAX_NODE, &nodeCntHint)) {
         fprintf(stderr, "Bad vertex count on first line\n");
         exit(EXIT_FAILURE);
     }
 
-    // discard rest of first line
-    int ch;
-    while ((ch = fgetc(fp)) != '\n' && ch != EOF);
-    // this reads each activity line and add its edge
-    char line[256];
     actCnt = 0;
-    while (fgets(line, sizeof line, fp)) {
-        if (line[0] == '\n' || line[0] == '#') continue;   
-
+    while (readLine(fp, line, sizeof line)) {
+        const char *id = strtok(line, spaces);
+        if (!id || id[0] == '#') continue;
         if (actCnt >= MAX_ACT) {
             fprintf(stderr, "Error: too many activities (>%d)\n", MAX_ACT);
             exit(EXIT_FAILURE);
         }
 
-        if (sscanf(line, " %c %63s %d %d %d", &act[actCnt].id, act[actCnt].name, &act[actCnt].src, &act[actCnt].dest, &act[actCnt].dur) != 5)
-        {
-            fprintf(stderr, "Error activity line: %s", line);
+        Activity *a = &act[actCnt];
+        const char *name = strtok(NULL, spaces);
+        if (id[1] != '\0' || !name || strlen(name) >= sizeof a->name ||
+            !parseNumber(strtok(NULL, spaces), 1, MAX_NODE, &a->src) ||
+            !parseNumber(strtok(NULL, spaces), 1, MAX_NODE, &a->dest) ||
+            !parseNumber(strtok(NULL, spaces), 0, INT_MAX, &a->dur)) {
+            fprintf(stderr, "Invalid activity %d\n", actCnt + 1);
             exit(EXIT_FAILURE);
         }
 
-        addEdge(act[actCnt].src, act[actCnt].dest, act[actCnt].dur);
+        a->id = id[0];
+        memcpy(a->name, name, strlen(name) + 1);
+        addEdge(a->src, a->dest, a->dur);
         actCnt++;
     }
     fclose(fp);
@@ -170,7 +201,7 @@ static void forwardPass(void) {
 
 // Backward pass: compute latest start times and slack
 static void backwardPass(void) {
-    const int projectLen = earliest[nodeCnt];
+    const long long projectLen = earliest[nodeCnt];
     // initialize latest[] to project length
     for (int v = 1; v <= nodeCnt; ++v)
         latest[v] = projectLen;
@@ -213,7 +244,7 @@ static void printResults(void) {
     puts("\nNode  Earliest Start Time     Latest Start Time     Slack Time");
     puts("-----------------------------------------------------------------");
     for (int v = 1; v <= nodeCnt; ++v)
-        printf("%-5d        %-9d        %-9d               %-5d%s\n", v, earliest[v], latest[v], slack[v], slack[v] == 0 ? "     *" : "");
+        printf("%-5d        %-9lld        %-9lld               %-5lld%s\n", v, earliest[v], latest[v], slack[v], slack[v] == 0 ? "     *" : "");
 
     int path[MAX_NODE + 1], len = 0;
     for (int cur = nodeCnt; cur; cur = parent[cur]) path[len++] = cur;
@@ -222,7 +253,7 @@ static void printResults(void) {
     for (int i = len - 1; i >= 0; --i)
         printf("%d%s", path[i], i ? " -> " : "\n");
 
-    printf("Project length: %d\n", earliest[nodeCnt]);
+    printf("Project length: %lld\n", earliest[nodeCnt]);
 }
 
 // Free all allocated edges in graph
